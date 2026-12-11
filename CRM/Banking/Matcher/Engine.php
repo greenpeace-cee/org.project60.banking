@@ -138,7 +138,7 @@ class CRM_Banking_Matcher_Engine {
    *   Set this to TRUE if you want to re-match processed transactions. This
    *   will destroy all records of the execution!
    */
-  // phpcs:ignore Generic.Metrics.CyclomaticComplexity.TooHigh
+  // phpcs:ignore Generic.Metrics.CyclomaticComplexity.TooHigh, Generic.Metrics.NestingLevel.TooHigh
   public function match($btx_id, $override_processed = FALSE) {
     // TODO: timeout is 30s - do we need a setting here?
     $lock_timeout = 30;
@@ -148,86 +148,87 @@ class CRM_Banking_Matcher_Engine {
       return FALSE;
     }
 
-    // load btx
-    $btx = new CRM_Banking_BAO_BankTransaction();
-    $btx->get('id', $btx_id);
+    try {
+      // load btx
+      $btx = new CRM_Banking_BAO_BankTransaction();
+      $btx->get('id', $btx_id);
 
-    if (!$override_processed) {
-      // don't match already executed transactions...
-      $processed_status_id = CRM_Banking_Helpers_OptionValue::banking_helper_optionvalueid_by_groupname_and_name('civicrm_banking.bank_tx_status', 'Processed');
-      $ignored_status_id = CRM_Banking_Helpers_OptionValue::banking_helper_optionvalueid_by_groupname_and_name('civicrm_banking.bank_tx_status', 'Ignored');
-      if ($btx->status_id == $processed_status_id || $btx->status_id == $ignored_status_id) {
-        // will not match already executed transactions
-        $lock->release();
-        return TRUE;
+      if (!$override_processed) {
+        // don't match already executed transactions...
+        $processed_status_id = CRM_Banking_Helpers_OptionValue::banking_helper_optionvalueid_by_groupname_and_name('civicrm_banking.bank_tx_status', 'Processed');
+        $ignored_status_id = CRM_Banking_Helpers_OptionValue::banking_helper_optionvalueid_by_groupname_and_name('civicrm_banking.bank_tx_status', 'Ignored');
+        if ($btx->status_id == $processed_status_id || $btx->status_id == $ignored_status_id) {
+          // will not match already executed transactions
+          return TRUE;
+        }
       }
-    }
 
-    // reset the BTX suggestion list
-    $btx->resetSuggestions();
+      // reset the BTX suggestion list
+      $btx->resetSuggestions();
 
-    // reset the cache / context object
-    $context = new CRM_Banking_Matcher_Context($btx);
-    $logger = CRM_Banking_Helpers_Logger::getLogger();
+      // reset the cache / context object
+      $context = new CRM_Banking_Matcher_Context($btx);
+      $logger = CRM_Banking_Helpers_Logger::getLogger();
 
-    // run through the list of matchers
-    $logger->setTimer('matching');
-    // run through the list of matchers
-    $all_matchers = $this->getMatchers();
-    if (empty($all_matchers)) {
-      CRM_Core_Session::setStatus(E::ts('No matcher plugins configured!'), E::ts('No processors'), 'alert');
-    }
-    else {
-      foreach ($all_matchers as $weight => $matchers) {
-        foreach ($matchers as $matcher) {
-          try {
-            // run matchers to generate suggestions
-            $logger->setTimer('matcher');
+      // run through the list of matchers
+      $logger->setTimer('matching');
+      // run through the list of matchers
+      $all_matchers = $this->getMatchers();
+      if (empty($all_matchers)) {
+        CRM_Core_Session::setStatus(E::ts('No matcher plugins configured!'), E::ts('No processors'), 'alert');
+      }
+      else {
+        foreach ($all_matchers as $weight => $matchers) {
+          foreach ($matchers as $matcher) {
             try {
-              $continue = $this->matchPlugin($matcher, $context);
+              // run matchers to generate suggestions
+              $logger->setTimer('matcher');
+              try {
+                $continue = $this->matchPlugin($matcher, $context);
+              }
+              catch (Exception $e) {
+                // should this be configurable?
+                $continue = TRUE;
+                $logger->logError("Matcher [{$matcher->getPluginID()}] caused exception: '{$e->getMessage()}' but will be ignored.");
+              }
+              $logger->logTime("Matcher [{$matcher->getPluginID()}]", 'matcher');
+
+              if (!$continue) {
+                $logger->logTime("Matching of btx [{$btx_id}]", 'matcher');
+                return TRUE;
+              }
+
+              // check if we can execute the suggestion right aways
+              $abort = $this->checkAutoExecute($matcher, $btx);
+              if ($abort) {
+                $logger->logDebug("Matcher [{$matcher->getPluginID()}] executed automatically.");
+                $logger->logTime("Matching of btx [{$btx_id}]", 'matcher');
+                return FALSE;
+              }
             }
             catch (Exception $e) {
-              // should this be configurable?
-              $continue = TRUE;
-              $logger->logError("Matcher [{$matcher->getPluginID()}] caused exception: '{$e->getMessage()}' but will be ignored.");
-            }
-            $logger->logTime("Matcher [{$matcher->getPluginID()}]", 'matcher');
-
-            if (!$continue) {
-              $lock->release();
-              $logger->logTime("Matching of btx [{$btx_id}]", 'matcher');
-              return TRUE;
-            }
-
-            // check if we can execute the suggestion right aways
-            $abort = $this->checkAutoExecute($matcher, $btx);
-            if ($abort) {
-              $logger->logDebug("Matcher [{$matcher->getPluginID()}] executed automatically.");
-              $lock->release();
-              $logger->logTime("Matching of btx [{$btx_id}]", 'matcher');
+              // @ignoreException
+              $matcher_id = $matcher->getPluginID();
+              error_log("org.project60.banking - Exception during the execution of matcher [$matcher_id], error was: " . $e->getMessage());
               return FALSE;
             }
           }
-          catch (Exception $e) {
-            // @ignoreException
-            $matcher_id = $matcher->getPluginID();
-            error_log("org.project60.banking - Exception during the execution of matcher [$matcher_id], error was: " . $e->getMessage());
-            $lock->release();
-            return FALSE;
-          }
         }
       }
+      $btx->saveSuggestions();
+
+      // set the status
+      $newStatus = CRM_Banking_Helpers_OptionValue::banking_helper_optionvalueid_by_groupname_and_name('civicrm_banking.bank_tx_status', 'Suggestions');
+      $btx->status_id = $newStatus;
+      $btx->setStatus($newStatus);
+
+      $logger->logTime("Matching of btx [{$btx_id}]", 'matcher');
+      return FALSE;
     }
-    $btx->saveSuggestions();
-
-    // set the status
-    $newStatus = CRM_Banking_Helpers_OptionValue::banking_helper_optionvalueid_by_groupname_and_name('civicrm_banking.bank_tx_status', 'Suggestions');
-    $btx->status_id = $newStatus;
-    $btx->setStatus($newStatus);
-
-    $lock->release();
-    $logger->logTime("Matching of btx [{$btx_id}]", 'matcher');
-    return FALSE;
+    finally {
+      // Release the lock on every path, including PHP errors that escape the matchers.
+      $lock->release();
+    }
   }
 
   /**
